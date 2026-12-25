@@ -1,0 +1,156 @@
+---
+# This workflow is for CMake-based build/test with extra flags.
+name: cmake build extra
+
+"on": [push, pull_request]
+
+jobs:
+  build:
+    name: >-
+      ${{ matrix.os }} ${{ matrix.c_compiler }} ${{ matrix.build_type }}
+      dll:${{ matrix.shared_libs }} ${{ matrix.cmake_options }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+
+    strategy:
+      # Deliver the feedback for all matrix combinations.
+      fail-fast: false
+
+      matrix:
+        include:
+          - os: ubuntu-latest
+            build_type: Debug
+            c_compiler: clang
+            shared_libs: "on"
+            cmake_options: >-
+              -Denable_atomic_uncollectable=on -Denable_munmap=off
+          - os: ubuntu-26.04-arm
+            build_type: MinSizeRel
+            c_compiler: clang
+            shared_libs: "on"
+            cmake_options: -Denable_gc_assertions=on
+          - os: ubuntu-latest
+            build_type: Release
+            c_compiler: clang
+            shared_libs: "off"
+            cmake_options: -Denable_gc_assertions=on -Denable_large_config=on
+          - os: ubuntu-latest
+            build_type: Debug
+            c_compiler: clang
+            shared_libs: "on"
+            cmake_options: >-
+              -Denable_gc_assertions=on -Denable_large_config=on
+              -Denable_redirect_malloc=on -Denable_rwlock=on
+              -DCFLAGS_EXTRA=-DIGNORE_FREE
+          - os: ubuntu-latest
+            build_type: Debug
+            c_compiler: gcc
+            shared_libs: "off"
+            cmake_options: -Denable_gc_debug=on
+          - os: ubuntu-latest
+            build_type: MinSizeRel
+            c_compiler: gcc
+            shared_libs: "on"
+            cmake_options: >-
+              -Denable_large_config=on
+              -DCFLAGS_EXTRA=-DTEST_NO_THREADS
+          - os: ubuntu-latest
+            build_type: MinSizeRel
+            c_compiler: gcc
+            shared_libs: "off"
+            cmake_options: -Denable_threads=off
+          - os: windows-latest
+            build_type: Debug
+            c_compiler: cl
+            shared_libs: "on"
+            cmake_options: >-
+              -Denable_cplusplus=on
+              -DCFLAGS_EXTRA='-DLINT2 -analyze'
+          - os: windows-latest
+            build_type: Debug
+            c_compiler: cl
+            shared_libs: "off"
+            cmake_options: >-
+              -Denable_cplusplus=on
+              -DCMAKE_C_FLAGS_DEBUG='/fsanitize=address /MDd /Zi /Ob0 /Od'
+              -DCMAKE_CXX_FLAGS_DEBUG='/fsanitize=address /MDd /Zi /Ob0 /Od'
+              -DCMAKE_EXE_LINKER_FLAGS_DEBUG='/debug /INCREMENTAL:NO'
+              -DCMAKE_SHARED_LINKER_FLAGS_DEBUG='/debug /INCREMENTAL:NO'
+              -DCMAKE_MODULE_LINKER_FLAGS_DEBUG='/debug /INCREMENTAL:NO'
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Checkout libatomic_ops repository
+        # Only if the compiler does not support GCC atomic intrinsics.
+        if: ${{ matrix.c_compiler == 'cl' }}
+        uses: actions/checkout@v7
+        with:
+          repository: bdwgc/libatomic_ops
+          path: libatomic_ops
+
+      - name: Find MSVC ASan runtime
+        # Make the ASan DLL available to the test executables.
+        if: >-
+          ${{ matrix.c_compiler == 'cl'
+          && contains(matrix.cmake_options, '/fsanitize=address') }}
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} (
+            'Microsoft Visual Studio\Installer\vswhere.exe'
+          )
+          $asanDir = 'VC\Tools\MSVC\*\bin\Hostx64\x64'
+          $asanName = 'clang_rt.asan_dynamic-x86_64.dll'
+          $asanPattern = Join-Path $asanDir $asanName
+          $vswhereArgs = @(
+            '-latest',
+            '-products',
+            '*',
+            '-requires',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            '-find',
+            $asanPattern
+          )
+          $asanRuntime = & $vswhere @vswhereArgs |
+            Sort-Object -Descending | Select-Object -First 1
+          if (-not $asanRuntime) {
+            throw 'MSVC ASan runtime not found'
+          }
+          $asanBin = Split-Path -Parent $asanRuntime
+          Add-Content -Path $env:GITHUB_PATH -Value $asanBin
+
+      - name: Configure CMake
+        # Configure CMake in a build subdirectory.
+        run: >
+          cmake -B ${{ github.workspace }}/build
+          -S ${{ github.workspace }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DCMAKE_C_COMPILER=${{ matrix.c_compiler }}
+          -DGC_BUILD_SHARED_LIBS=${{ matrix.shared_libs }}
+          -Denable_werror=on
+          -Werror=author
+          ${{ matrix.cmake_options }}
+
+      - name: Build
+        # Build the code with the given configuration.
+        run: >
+          cmake --build ${{ github.workspace }}/build
+          --config ${{ matrix.build_type }} --verbose --parallel
+
+      - name: Test
+        working-directory: ${{ github.workspace }}/build
+        # Execute tests defined by the CMake configuration.
+        run: >
+          ctest --build-config ${{ matrix.build_type }} --verbose --parallel
+
+      - name: Test enforcing mprotect-based VDB
+        # MSVC ASan intercepts first-chance access-violation exceptions,
+        # preventing the collector from handling the write faults on
+        # self-protected pages used by the mprotect-based VDB, thus the
+        # test is skipped.
+        if: ${{ !contains(matrix.cmake_options, '/fsanitize=address') }}
+        working-directory: ${{ github.workspace }}/build
+        env:
+          GC_USE_GETWRITEWATCH: "0"
+        run: >
+          ctest --build-config ${{ matrix.build_type }} --verbose

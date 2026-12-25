@@ -1,0 +1,182 @@
+---
+# This workflow is for CMake-based build/test running on multiple platforms.
+name: cmake build
+
+"on": [push, pull_request]
+
+jobs:
+  build:
+    name: >-
+      ${{ matrix.os }} ${{ matrix.c_compiler }} -m${{ matrix.m_abi }}
+      thr:${{ matrix.threads }}
+      rwlock:${{ matrix.rwlock }}
+      redir:${{ matrix.redirect_malloc }}
+      dll:${{ matrix.shared_libs }}
+      cpp:${{ matrix.cplusplus }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+
+    strategy:
+      # Deliver the feedback for all matrix combinations.
+      fail-fast: false
+
+      matrix:
+        os:
+          - macos-26-intel
+          - macos-latest
+          - ubuntu-26.04-arm
+          - ubuntu-latest
+          - windows-11-arm
+          - windows-latest
+        c_compiler: [cl, clang, gcc]
+        m_abi: ["32", "64"]
+        build_type: [Release]
+        cplusplus: ["off", "on"]
+        gc_assertions: ["on"]
+        gc_dump: ["on"]
+        large_config: ["on"]
+        redirect_malloc: ["off", "on"]
+        rwlock: ["off", "on"]
+        threads: ["off", "on"]
+        shared_libs: ["off", "on"]
+        exclude:
+          - os: macos-26-intel
+            c_compiler: cl
+          - os: macos-26-intel
+            c_compiler: gcc
+          - os: macos-latest
+            c_compiler: cl
+          - os: macos-latest
+            c_compiler: gcc
+          - os: ubuntu-26.04-arm
+            c_compiler: cl
+          - os: ubuntu-latest
+            c_compiler: cl
+          - threads: "off"
+            rwlock: "on"
+          - os: macos-26-intel
+            cplusplus: "off"
+          - os: macos-latest
+            cplusplus: "off"
+          - os: ubuntu-26.04-arm
+            cplusplus: "off"
+          - os: ubuntu-latest
+            cplusplus: "off"
+          - os: windows-latest
+            c_compiler: cl
+            cplusplus: "off"
+          - os: windows-11-arm
+            c_compiler: cl
+            cplusplus: "off"
+          # 32-bit ABI is supported on Ubuntu/x86_64 and Windows/x86_64 only.
+          - os: macos-26-intel
+            m_abi: "32"
+          - os: macos-latest
+            m_abi: "32"
+          - os: ubuntu-26.04-arm
+            m_abi: "32"
+          - os: windows-11-arm
+            m_abi: "32"
+          # mingw-w64 gcc has no 32-bit libs.
+          - os: windows-latest
+            c_compiler: gcc
+            m_abi: "32"
+          # TODO: replacement operator cannot be inline
+          - os: windows-latest
+            c_compiler: clang
+            cplusplus: "on"
+          - os: windows-latest
+            c_compiler: gcc
+            cplusplus: "off"
+          - os: windows-11-arm
+            c_compiler: clang
+            cplusplus: "on"
+          - os: windows-11-arm
+            c_compiler: gcc
+            cplusplus: "off"
+        include:
+          # Derive the C++ compiler from the C compiler.
+          - c_compiler: cl
+            cxx_compiler: cl
+          - c_compiler: clang
+            cxx_compiler: clang++
+          - c_compiler: gcc
+            cxx_compiler: g++
+          # Override the default MSVC generator for Windows.
+          - c_compiler: gcc
+            cmake_generator_opt: -G "Unix Makefiles"
+          - c_compiler: clang
+            cmake_generator_opt: -G "Unix Makefiles"
+          # Pass the target ABI flag to the compiler.
+          # Note: `CMAKE_<LANG>_FLAGS` is also used by the link driver and
+          # by the configure-time checks, unlike `CFLAGS_EXTRA`.
+          - m_abi: "32"
+            cmake_abi_opt: -DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32
+          - os: windows-latest
+            m_abi: "32"
+            c_compiler: cl
+            cmake_abi_opt: -A Win32
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Checkout libatomic_ops repository
+        # Only if the compiler does not support GCC atomic intrinsics.
+        if: ${{ matrix.c_compiler == 'cl' && matrix.threads == 'on' }}
+        uses: actions/checkout@v7
+        with:
+          repository: bdwgc/libatomic_ops
+          path: libatomic_ops
+
+      - name: Install gcc-multilib (Ubuntu)
+        # Required to build 32-bit binaries on a 64-bit runner.
+        if: ${{ matrix.m_abi != '64' && runner.os == 'Linux' }}
+        run: |
+          sudo apt update
+          sudo apt install -y --no-install-recommends gcc-multilib g++-multilib
+
+      - name: Configure CMake
+        # Configure CMake in a build subdirectory.
+        run: >
+          cmake -B ${{ github.workspace }}/build
+          -S ${{ github.workspace }}
+          ${{ matrix.cmake_generator_opt }}
+          ${{ matrix.cmake_abi_opt }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx_compiler }}
+          -DCMAKE_C_COMPILER=${{ matrix.c_compiler }}
+          -DGC_BUILD_SHARED_LIBS=${{ matrix.shared_libs }}
+          -Denable_cplusplus=${{ matrix.cplusplus }}
+          -Denable_gc_assertions=${{ matrix.gc_assertions }}
+          -Denable_gc_dump=${{ matrix.gc_dump }}
+          -Denable_large_config=${{ matrix.large_config }}
+          -Denable_redirect_malloc=${{ matrix.redirect_malloc }}
+          -Denable_rwlock=${{ matrix.rwlock }}
+          -Denable_threads=${{ matrix.threads }}
+          -Denable_werror=on
+          -Werror=author
+
+      - name: Build
+        # Build the code with the given configuration.
+        # Build serially on Windows to avoid Strawberry `gmake -Otarget` fail.
+        run: >
+          cmake --build ${{ github.workspace }}/build
+          --config ${{ matrix.build_type }} --verbose
+          --parallel ${{ runner.os == 'Windows' && '1' || '8' }}
+
+      - name: Test
+        timeout-minutes: 4
+        working-directory: ${{ github.workspace }}/build
+        # Execute tests defined by the CMake configuration.
+        run: >
+          ctest --build-config ${{ matrix.build_type }} --verbose --parallel
+
+      - name: Print tests output (Windows)
+        # The collector output goes to .gc.log files in Windows GUI apps.
+        if: ${{ always() && runner.os == 'Windows' }}
+        shell: bash
+        run: |
+          find . -name '*.gc.log' | while read -r file; do
+            echo "Contents of $file:"
+            cat "$file"
+          done
